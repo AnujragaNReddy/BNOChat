@@ -1,110 +1,151 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { useCollectionData } from 'react-firebase-hooks/firestore';
-import firebase, { firestore } from './firebase';
-import { Icon, Logo, LogoMark } from './icons';
+import { Icon, Logo } from './icons';
+import { Avatar, ChatAvatar, Menu, MenuItem, Switch, shortWhen } from './ui';
+import { ForwardDialog, NewChatDialog, ProfileForm } from './Dialogs';
+import Conversation from './Conversation';
+import Details from './Details';
+import CallScreen, { IncomingCall } from './Call';
+import { ACCENTS, useTheme } from './theme';
+import {
+  MAIN, createGroup, millis, openDirect, saveProfile, sendMessage, setPref, useAccount, useChats, useIncomingCall,
+} from './store';
 import hero from './assets/hero.jpg';
 import desk from './assets/desk.png';
 
-const ROOM = 'YOU&ME Group';
-const HISTORY = 50;
-const EMOJI = ['😊', '😂', '😍', '👍', '👋', '🙏', '🎉', '🔥', '❤️', '😮', '😢', '🤔', '☕', '🚀', '✅', '👀'];
-
 const NAV = [
-  { id: 'chats', label: 'Chats', icon: 'chat', title: 'Chats' },
-  { id: 'people', label: 'People', icon: 'group', title: 'People' },
-  { id: 'settings', label: 'Settings', icon: 'settings', title: 'Settings' },
+  { id: 'chats', label: 'Chats', icon: 'chat' },
+  { id: 'groups', label: 'Groups', icon: 'group' },
+  { id: 'people', label: 'People', icon: 'person' },
+  { id: 'starred', label: 'Starred', icon: 'star' },
+  { id: 'archived', label: 'Archived', icon: 'archive' },
+  { id: 'settings', label: 'Settings', icon: 'settings' },
 ];
+const EMPTY = {
+  chats: 'No chats yet.',
+  groups: 'No groups yet. Start one with New Chat.',
+  people: 'No one else here yet. People appear after they sign in for the first time.',
+  starred: 'Star a message from its menu to keep it here.',
+  archived: 'No archived chats.',
+};
 
-const clock = (date) => date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const canNotify = () => 'Notification' in window && Notification.permission === 'granted';
 
-function dayLabel(date) {
-  const yesterday = new Date();
-  yesterday.setDate(yesterday.getDate() - 1);
-  if (date.toDateString() === new Date().toDateString()) return 'Today';
-  if (date.toDateString() === yesterday.toDateString()) return 'Yesterday';
-  return date.toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' });
-}
-
-const when = (m) => (m.day === 'Today' ? m.time : m.day);
-
-function useRoom(user) {
-  // Newest first so the limit keeps the latest messages, then flipped for display.
-  const query = firestore.collection('messages').orderBy('createdAt', 'desc').limit(HISTORY);
-  const [docs, loading, error] = useCollectionData(query, { idField: 'id' });
-  const ordered = (docs || []).slice().reverse();
-
-  // Messages sent before names were stored have none, so reuse the sender's name if it is known.
-  const names = { };
-  ordered.forEach((doc) => { if (doc.displayName) names[doc.uid] = doc.displayName; });
-  names[user.uid] = user.displayName || 'You';
-
-  const messages = ordered.map((doc) => {
-    // createdAt is empty until the server confirms the message.
-    const date = doc.createdAt ? doc.createdAt.toDate() : new Date();
-    return {
-      id: doc.id,
-      uid: doc.uid,
-      text: doc.text || '',
-      name: names[doc.uid] || 'Member',
-      photo: doc.uid === user.uid ? user.photoURL : doc.photoURL,
-      mine: doc.uid === user.uid,
-      time: clock(date),
-      day: dayLabel(date),
-      pending: !doc.createdAt,
-    };
-  });
-  return { messages, loading, error };
-}
-
-function Avatar({ src, name, className = '' }) {
-  const [failed, setFailed] = useState(null);
-  if (!src || failed === src) {
-    return <span className={`avatar initial ${className}`} aria-hidden="true">{(name || '?').charAt(0).toUpperCase()}</span>;
-  }
+function Settings({ me, onExit, onError }) {
+  const [theme, setTheme] = useTheme();
+  const [notify, setNotify] = useState(canNotify() && localStorage.getItem('notify') !== 'off');
+  const changeNotify = async (on) => {
+    if (on && !canNotify()) {
+      const answer = 'Notification' in window ? await Notification.requestPermission() : 'denied';
+      if (answer !== 'granted') { onError('Allow notifications for this site in your browser settings.'); return; }
+    }
+    localStorage.setItem('notify', on ? 'on' : 'off');
+    setNotify(on);
+  };
   return (
-    <img className={`avatar ${className}`} src={src} onError={() => setFailed(src)} referrerPolicy="no-referrer" alt="" />
+    <div className="settings">
+      <div className="account">
+        <Avatar src={me.photo} name={me.name} className="big" />
+        <p>{me.email}</p>
+      </div>
+      <ProfileForm me={me} onSave={(info) => saveProfile(me, info)} />
+      <h3>Appearance</h3>
+      <div className="segments" role="group" aria-label="Theme">
+        {[['light', 'Light'], ['dark', 'Dark'], ['auto', 'Auto']].map(([mode, label]) => (
+          <button key={mode} aria-pressed={theme.mode === mode} onClick={() => setTheme({ mode })}>{label}</button>
+        ))}
+      </div>
+      <div className="swatches" role="group" aria-label="Colour">
+        {Object.entries(ACCENTS).map(([accent, colour]) => (
+          <button key={accent} aria-label={accent} title={accent} aria-pressed={theme.accent === accent} style={{ background: colour }} onClick={() => setTheme({ accent })} />
+        ))}
+      </div>
+      <h3>Notifications</h3>
+      <Switch icon="bell" label="Show while the app is open" on={notify} onChange={changeNotify} />
+      <button className="soft-btn" onClick={onExit}><Icon name="exit" />Sign out</button>
+    </div>
+  );
+}
+
+function ChatRow({ chat, active, onClick }) {
+  const last = chat.last || null;
+  return (
+    <button className={`chat-row ${active ? 'active' : ''}`} onClick={onClick}>
+      <ChatAvatar chat={chat} />
+      <span className="chat-row-text">
+        <span className="line"><strong>{chat.name}</strong><time>{last ? shortWhen(millis(chat.updatedAt)) : ''}</time></span>
+        <span className="line">
+          <span className="preview">{last ? last.line : 'No messages yet'}</span>
+          {chat.muted && <Icon name="bell" />}
+          {chat.pinned && <Icon name="pin" />}
+          {chat.unread > 0 && <b className={`badge ${chat.muted ? 'quiet' : ''}`}>{chat.unread > 99 ? '99+' : chat.unread}</b>}
+        </span>
+      </span>
+    </button>
   );
 }
 
 function Messenger({ user, onExit }) {
-  const { messages, loading, error } = useRoom(user);
+  const { me, prefs } = useAccount(user);
+  const { directory, chats: found, loading, error } = useChats(me);
+  const incoming = useIncomingCall(me);
+  const [selectedId, setSelectedId] = useState(MAIN);
   const [view, setView] = useState('chats');
   const [search, setSearch] = useState('');
-  const [popover, setPopover] = useState(null);
   const [showInfo, setShowInfo] = useState(false);
   const [chatOpen, setChatOpen] = useState(false); // small screens show one pane at a time
-  const [draft, setDraft] = useState('');
+  const [newChat, setNewChat] = useState(false);
+  const [forward, setForward] = useState(null);
+  const [target, setTarget] = useState(null); // message to scroll to
+  const [media, setMedia] = useState([]);
+  const [call, setCall] = useState(null);
   const [toast, setToast] = useState('');
-  const [found, setFound] = useState(null); // message to scroll to and highlight
-  const listRef = useRef();
-  const inputRef = useRef();
+  const previous = useRef(null);
 
-  const myName = user.displayName || 'You';
-  const last = messages[messages.length - 1];
-  const lastId = last ? last.id : '';
-
-  // Everyone who wrote one of the loaded messages, most recent first.
-  const people = [];
-  messages.slice().reverse().forEach((m) => {
-    if (!people.some((p) => p.uid === m.uid)) people.push(m);
-  });
-
-  const term = search.trim().toLowerCase();
-  const matches = term
-    ? messages.filter((m) => m.text.toLowerCase().includes(term) || m.name.toLowerCase().includes(term)).reverse()
-    : [];
-
-  useEffect(() => {
-    listRef.current.scrollTop = listRef.current.scrollHeight;
-  }, [lastId, chatOpen]);
+  const flag = (key, id) => !!(prefs[key] || {})[id];
+  const chats = found.map((c) => {
+    let { last } = c;
+    if (last) {
+      const who = last.uid === me.uid ? 'You' : (directory[last.uid] || { name: 'Member' }).name;
+      let line = last.text;
+      if (last.kind === 'system') line = `${who} ${last.text}`;
+      else if (c.type !== 'direct' || last.uid === me.uid) line = `${who}: ${last.text}`;
+      last = { ...last, line };
+    }
+    return { ...c, last, muted: flag('muted', c.id), pinned: flag('pinned', c.id), archived: flag('archived', c.id) };
+  }).sort((a, b) => b.pinned - a.pinned);
+  const chat = chats.find((c) => c.id === selectedId) || chats.find((c) => c.id === MAIN) || chats[0];
+  const unreadChats = chats.filter((c) => c.unread > 0 && !c.muted && !c.archived);
+  const unread = unreadChats.reduce((sum, c) => sum + c.unread, 0);
 
   useEffect(() => {
-    if (!found) return undefined;
-    const el = document.getElementById(`message-${found.id}`);
-    if (el) el.scrollIntoView({ block: 'center' });
-    const timer = setTimeout(() => setFound(null), 2000);
-    return () => clearTimeout(timer);
-  }, [found]);
+    document.title = unread ? `(${unread}) YOU&ME` : 'YOU&ME';
+    return () => { document.title = 'YOU&ME'; };
+  }, [unread]);
+
+  // Desktop notification when something arrives while the tab is in the background.
+  const lastIds = chats.map((c) => `${c.id}:${c.last ? c.last.id : ''}`).join();
+  useEffect(() => {
+    if (loading) return;
+    const seen = previous.current;
+    previous.current = {};
+    chats.forEach((c) => {
+      previous.current[c.id] = c.last ? c.last.id : '';
+      const fresh = seen && c.last && seen[c.id] !== c.last.id && c.last.uid !== me.uid;
+      if (!fresh || c.muted || !document.hidden || !canNotify() || localStorage.getItem('notify') === 'off') return;
+      try {
+        const note = new Notification(c.name, { body: c.last.line, tag: c.id });
+        note.onclick = () => { window.focus(); setSelectedId(c.id); setChatOpen(true); };
+      } catch (e) { /* some mobile browsers only allow these from a service worker */ }
+    });
+  }, [lastIds, loading]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // A deleted chat takes its starred copies with it.
+  const starred = Object.entries(prefs.starred || {}).map(([id, s]) => ({ id, ...s }))
+    .sort((a, b) => millis(b.at) - millis(a.at));
+  const orphans = loading || error ? '' : starred.filter((s) => !found.some((c) => c.id === s.chatId)).map((s) => s.id).join();
+  useEffect(() => {
+    if (orphans) orphans.split(',').forEach((id) => setPref(me.uid, 'starred', id, null).catch(() => {}));
+  }, [orphans, me.uid]);
 
   useEffect(() => {
     if (!toast) return undefined;
@@ -112,103 +153,76 @@ function Messenger({ user, onExit }) {
     return () => clearTimeout(timer);
   }, [toast]);
 
-  useEffect(() => {
-    const close = (e) => {
-      if (e.type === 'keydown' ? e.key === 'Escape' : !e.target.closest('.pop-wrap')) setPopover(null);
-    };
-    document.addEventListener('mousedown', close);
-    document.addEventListener('keydown', close);
-    return () => {
-      document.removeEventListener('mousedown', close);
-      document.removeEventListener('keydown', close);
-    };
-  }, []);
-
-  const togglePop = (name) => setPopover((open) => (open === name ? null : name));
+  const openChat = (id, messageId) => {
+    setSelectedId(id);
+    setTarget(messageId ? { id: messageId } : null);
+    setChatOpen(true);
+    setSearch('');
+  };
+  const openPerson = (uid) => openDirect(me, uid, found).then((id) => openChat(id))
+    .catch(() => setToast("That chat couldn't be opened. Please try again."));
   const goTo = (id) => { setView(id); setSearch(''); setChatOpen(false); };
-  const showMessage = (id) => { setChatOpen(true); setFound({ id }); };
 
-  const send = async (e) => {
-    e.preventDefault();
-    const text = draft.trim();
-    if (!text) return;
-    setDraft('');
-    setPopover(null);
-    try {
-      await firestore.collection('messages').add({
-        text,
-        createdAt: firebase.firestore.FieldValue.serverTimestamp(),
-        uid: user.uid,
-        photoURL: user.photoURL,
-        displayName: user.displayName,
-      });
-    } catch (err) {
-      // Put the text back, unless something new has been typed meanwhile.
-      setDraft((current) => current || text);
-      setToast('Your message was not sent. Please try again.');
-    }
+  const forwardTo = async (targets) => {
+    await Promise.all(targets.map((c) => sendMessage(me, c, { text: forward.text, file: forward.file, forwarded: true })));
+    setForward(null);
+    setToast('Forwarded');
   };
 
-  const title = term ? 'Search results' : NAV.find((n) => n.id === view).title;
-  let status = 'Group chat';
-  if (people.length) status = `Group chat · ${people.length} recently active`;
-
-  const personRow = (m, detail) => (
-    <button key={m.id} className="chat-row" onClick={() => showMessage(m.id)}>
-      <Avatar src={m.photo} name={m.name} />
+  const people = Object.values(directory).filter((p) => p.uid !== me.uid).sort((a, b) => a.name.localeCompare(b.name));
+  const term = search.trim().toLowerCase();
+  const matches = (text) => (text || '').toLowerCase().includes(term);
+  const rows = (list) => list.map((c) => <ChatRow key={c.id} chat={c} active={chat && c.id === chat.id} onClick={() => openChat(c.id)} />);
+  const personRows = (list) => list.map((p) => (
+    <button key={p.uid} className="chat-row" onClick={() => openPerson(p.uid)}>
+      <Avatar src={p.photo} name={p.name} />
       <span className="chat-row-text">
-        <span className="line"><strong>{m.name}{m.mine && m.name !== 'You' ? ' (you)' : ''}</strong><time>{when(m)}</time></span>
-        <span className="line"><span className="preview">{detail}</span></span>
+        <span className="line"><strong>{p.name}</strong></span>
+        <span className="line"><span className="preview">{p.about || 'Start a private chat'}</span></span>
       </span>
     </button>
-  );
+  ));
 
   let list;
   if (term) {
-    list = matches.length
-      ? matches.map((m) => personRow(m, m.text))
-      : <p className="empty">Nothing in the latest {HISTORY} messages matches "{search.trim()}".</p>;
-  } else if (view === 'people') {
-    list = people.length
-      ? people.map((m) => personRow(m, m.text))
-      : <p className="empty">{loading ? 'Loading…' : 'People appear here once they send a message.'}</p>;
-  } else if (view === 'settings') {
-    list = (
-      <div className="account">
-        <Avatar src={user.photoURL} name={myName} className="big" />
-        <h3>{myName}</h3>
-        <p>{user.email}</p>
-        <button className="soft-btn" onClick={onExit}><Icon name="exit" />Sign out</button>
-      </div>
-    );
-  } else {
-    list = (
-      <button className="chat-row active" onClick={() => setChatOpen(true)}>
-        <LogoMark className="avatar" />
+    list = [
+      ...rows(chats.filter((c) => matches(c.name) || (c.last && matches(c.last.line)))),
+      ...personRows(people.filter((p) => matches(p.name))),
+    ];
+  } else if (view === 'people') list = personRows(people);
+  else if (view === 'groups') list = rows(chats.filter((c) => c.type !== 'direct' && !c.archived));
+  else if (view === 'archived') list = rows(chats.filter((c) => c.archived));
+  else if (view === 'starred') {
+    list = starred.map((s) => (
+      <button key={s.id} className="chat-row" onClick={() => openChat(s.chatId, s.id)}>
         <span className="chat-row-text">
-          <span className="line"><strong>{ROOM}</strong><time>{last ? when(last) : ''}</time></span>
-          <span className="line">
-            <span className="preview">{last ? `${last.mine ? 'You' : last.name}: ${last.text}` : 'No messages yet'}</span>
-          </span>
+          <span className="line"><strong>{s.name}</strong><time>{shortWhen(millis(s.at))}</time></span>
+          <span className="line"><span className="preview">{s.text}</span></span>
         </span>
       </button>
-    );
-  }
+    ));
+  } else list = rows(chats.filter((c) => !c.archived));
+
+  const title = term ? 'Search results' : NAV.find((n) => n.id === view).label;
+  const caller = incoming && (directory[incoming.from] || { uid: incoming.from, name: 'Member' });
 
   return (
     <div className={`app ${chatOpen ? 'chat-open' : ''} ${showInfo ? 'info-open' : ''}`}>
       <aside className="sidebar">
         <Logo />
+        <button className="primary-btn new-chat" onClick={() => setNewChat(true)}><Icon name="plus" /><span>New Chat</span></button>
         <nav aria-label="Main">
           {NAV.map((item) => (
             <button
               key={item.id}
               className={`nav-item ${view === item.id ? 'active' : ''}`}
               aria-label={item.label}
+              title={item.label}
               aria-current={view === item.id ? 'page' : undefined}
               onClick={() => goTo(item.id)}
             >
               <Icon name={item.icon} /><span>{item.label}</span>
+              {item.id === 'chats' && unread > 0 && <b className="badge">{unread > 99 ? '99+' : unread}</b>}
             </button>
           ))}
         </nav>
@@ -219,133 +233,122 @@ function Messenger({ user, onExit }) {
         <header className="topbar">
           <label className="search">
             <Icon name="search" />
-            <input
-              type="search"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search messages and people..."
-              aria-label="Search messages and people"
-            />
+            <input type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search chats and people..." aria-label="Search chats and people" />
           </label>
-          <div className="pop-wrap">
-            <button className="me-btn" aria-label="Your account" aria-expanded={popover === 'me'} onClick={() => togglePop('me')}>
-              <Avatar src={user.photoURL} name={myName} />
-            </button>
-            {popover === 'me' && (
-              <div className="popover">
-                <h3>{myName}</h3>
-                <p>{user.email}</p>
-                <button onClick={onExit}><Icon name="exit" /><span>Sign out</span></button>
-              </div>
-            )}
+          <div className="topbar-right">
+            <Menu
+              label={`Notifications, ${unreadChats.length} unread chats`}
+              buttonClass="round-btn"
+              trigger={<><Icon name="bell" />{unreadChats.length > 0 && <b className="dot-count">{unreadChats.length}</b>}</>}
+            >
+              {(close) => (
+                <>
+                  <h3>Unread</h3>
+                  {unreadChats.length === 0 && <p>You're all caught up.</p>}
+                  {unreadChats.map((c) => (
+                    <button key={c.id} onClick={() => { close(); openChat(c.id); }}>
+                      <ChatAvatar chat={c} className="tiny" /><span>{c.name}</span><b className="badge">{c.unread}</b>
+                    </button>
+                  ))}
+                </>
+              )}
+            </Menu>
+            <Menu label="Your account" buttonClass="me-btn" trigger={<Avatar src={me.photo} name={me.name} />}>
+              {(close) => (
+                <>
+                  <h3>{me.name}</h3>
+                  <p>{me.email}</p>
+                  <MenuItem icon="settings" onClick={() => { close(); goTo('settings'); }}>Settings</MenuItem>
+                  <MenuItem icon="exit" onClick={onExit}>Sign out</MenuItem>
+                </>
+              )}
+            </Menu>
           </div>
         </header>
 
         <section className="card chat-list" aria-label={title}>
-          <div className="list-head"><h2>{title}</h2></div>
-          <div className="list-scroll">{list}</div>
+          <div className="list-head">
+            <h2>{title}</h2>
+            <button className="icon-btn" aria-label="New chat" title="New chat" onClick={() => setNewChat(true)}><Icon name="plus" /></button>
+          </div>
+          <div className="list-scroll">
+            {!term && view === 'settings' ? <Settings key={me.name + me.about} me={me} onExit={onExit} onError={setToast} /> : (
+              <>
+                {list}
+                {list.length === 0 && <p className="empty">{term ? `Nothing matches "${search.trim()}".` : loading ? 'Loading…' : EMPTY[view]}</p>}
+              </>
+            )}
+          </div>
         </section>
 
-        <main className="card conversation">
-          <header className="conv-head">
-            <button className="icon-btn back" aria-label="Back to chats" onClick={() => setChatOpen(false)}><Icon name="back" /></button>
-            <LogoMark className="avatar" />
-            <div className="conv-title">
-              <h2>{ROOM}</h2>
-              <p>{status}</p>
-            </div>
-            <button className="round-btn info-toggle" aria-label="Chat details" onClick={() => setShowInfo(true)}><Icon name="more" /></button>
-          </header>
-
-          <div className="messages" ref={listRef} role="log" aria-label={`Messages in ${ROOM}`}>
-            {loading && <p className="empty">Loading messages…</p>}
-            {error && (
-              <p className="empty error" role="alert">
-                {error.code === 'permission-denied'
-                  ? "Your account doesn't have permission to read this chat. Check the Firestore rules."
-                  : "Messages couldn't be loaded. Check your connection and reload."}
-              </p>
-            )}
-            {!loading && !error && messages.length === 0 && <p className="empty">No messages yet. Say hello 👋</p>}
-            {messages.map((m, i) => {
-              const before = messages[i - 1];
-              const newDay = !before || before.day !== m.day;
-              return (
-                <React.Fragment key={m.id}>
-                  {newDay && <div className="day"><span>{m.day}</span></div>}
-                  <div id={`message-${m.id}`} className={`row ${m.mine ? 'mine' : ''} ${found && found.id === m.id ? 'found' : ''}`}>
-                    <Avatar src={m.photo} name={m.name} />
-                    <div className="bubble">
-                      {!m.mine && (newDay || before.uid !== m.uid) && <strong className="sender">{m.name}</strong>}
-                      {m.text}
-                      <span className="meta">
-                        {m.pending ? 'Sending…' : m.time}
-                        {m.mine && !m.pending && <Icon name="check" />}
-                      </span>
-                    </div>
-                  </div>
-                </React.Fragment>
-              );
-            })}
-          </div>
-
-          <form className="composer" onSubmit={send}>
-            <div className="field">
-              <input
-                ref={inputRef}
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                placeholder="Type a message..."
-                aria-label="Type a message"
-              />
-              <div className="pop-wrap">
-                <button type="button" className="icon-btn" aria-label="Add emoji" aria-expanded={popover === 'emoji'} onClick={() => togglePop('emoji')}><Icon name="smile" /></button>
-                {popover === 'emoji' && (
-                  <div className="popover emoji">
-                    {EMOJI.map((emoji) => (
-                      <button
-                        type="button"
-                        key={emoji}
-                        aria-label={`Insert ${emoji}`}
-                        onClick={() => { setDraft(draft + emoji); setPopover(null); inputRef.current.focus(); }}
-                      >
-                        {emoji}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-            <button type="submit" className="fab" aria-label="Send" disabled={!draft.trim()}><Icon name="send" /></button>
-          </form>
-        </main>
-
-        <aside className="info" aria-label="Chat details">
-          <div className="card profile">
-            <button className="icon-btn info-close" aria-label="Close details" onClick={() => setShowInfo(false)}><Icon name="close" /></button>
-            <LogoMark className="portrait" />
-            <h2>{ROOM}</h2>
-            <p>Group chat</p>
-          </div>
-          <div className="card block">
-            <h3>About</h3>
-            <p>The shared room for everyone signed in to YOU&amp;ME.</p>
-          </div>
-          {people.length > 0 && (
-            <div className="card block">
-              <h3>Recently active</h3>
-              {people.slice(0, 6).map((p) => (
-                <div className="person" key={p.uid}>
-                  <Avatar src={p.photo} name={p.name} className="tiny" />
-                  <span>{p.name}</span>
-                  <time>{when(p)}</time>
-                </div>
-              ))}
-            </div>
-          )}
-        </aside>
+        {chat ? (
+          <>
+            <Conversation
+              key={chat.id}
+              me={me}
+              chat={chat}
+              directory={directory}
+              prefs={prefs}
+              target={target}
+              onBack={() => setChatOpen(false)}
+              onInfo={() => setShowInfo(true)}
+              onCall={(video) => { if (!call) setCall({ key: Date.now(), peer: chat.peer, chat, chatId: chat.id, video }); }}
+              onForward={setForward}
+              onError={setToast}
+              onMedia={setMedia}
+            />
+            <Details
+              key={`details-${chat.id}`}
+              me={me}
+              chat={chat}
+              directory={directory}
+              prefs={prefs}
+              media={media}
+              onClose={() => setShowInfo(false)}
+              onMessage={(id) => { setShowInfo(false); setTarget({ id }); }}
+              onLeft={() => { setShowInfo(false); setChatOpen(false); setSelectedId(MAIN); }}
+              onError={setToast}
+            />
+          </>
+        ) : (
+          <main className="card conversation">
+            <p className={`empty ${error ? 'error' : ''}`} role={error ? 'alert' : undefined}>
+              {loading && 'Loading…'}
+              {error && (error.code === 'permission-denied'
+                ? "The database hasn't been set up for this version yet. Publish firestore.rules to your Firebase project, then reload."
+                : "Your chats couldn't be loaded. Check your connection and reload.")}
+            </p>
+          </main>
+        )}
       </div>
       <img className="desk" src={desk} alt="" />
+
+      {newChat && (
+        <NewChatDialog
+          people={people}
+          onClose={() => setNewChat(false)}
+          onDirect={async (uid) => { openChat(await openDirect(me, uid, found)); setNewChat(false); }}
+          onGroup={async (info, members) => { openChat(await createGroup(me, info, members)); setNewChat(false); }}
+        />
+      )}
+      {forward && <ForwardDialog chats={chats.filter((c) => c.blockedBy.length === 0)} onForward={forwardTo} onClose={() => setForward(null)} />}
+      {call && (
+        <CallScreen
+          key={call.key}
+          me={me}
+          peer={call.peer}
+          call={call}
+          onStarted={() => sendMessage(me, call.chat, { kind: 'system', text: `started ${call.video ? 'a video' : 'an audio'} call` }).catch(() => {})}
+          onClose={() => setCall(null)}
+        />
+      )}
+      {incoming && !call && (
+        <IncomingCall
+          call={incoming}
+          caller={caller}
+          onAccept={() => setCall({ key: incoming.id, id: incoming.id, peer: caller, chatId: incoming.chatId, video: incoming.video, offer: incoming.offer })}
+        />
+      )}
       <div className="toast-area" role="status">{toast && <div className="toast">{toast}</div>}</div>
     </div>
   );

@@ -2,7 +2,10 @@ import React from 'react';
 import ReactDOM from 'react-dom';
 import './index.css';
 import App from './App';
+import { initTheme } from './theme';
 import reportWebVitals from './reportWebVitals';
+
+initTheme();
 
 ReactDOM.render(
   <React.StrictMode>

@@ -1,0 +1,212 @@
+rules_version = '2';
+
+// chats/main is the public room. Its messages stay in the original top-level
+// `messages` collection, so the existing history is kept.
+// Every other chat keeps its messages in chats/{chatId}/messages, readable by members only.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function chat(id) { return get(/databases/$(database)/documents/chats/$(id)).data; }
+
+    // True when the only entry that differs in a {uid: value} map is the caller's own.
+    function onlyMyEntry(field) {
+      return request.resource.data.get(field, {}).diff(resource.data.get(field, {}))
+        .affectedKeys().hasOnly([me()]);
+    }
+
+    // ---- Messages ----
+
+    function validNewMessage() {
+      let d = request.resource.data;
+      return d.uid == me()
+        && d.createdAt == request.time
+        && d.text is string && d.text.size() <= 4000
+        && d.keys().hasOnly(['uid', 'text', 'createdAt', 'photoURL', 'displayName', 'kind', 'replyTo', 'file',
+          'forwarded', 'vanish', 'viewOnce'])
+        && (!('file' in d) || (d.file.data is string
+          && d.file.data.size() <= 700000
+          && d.file.data[0:5] == 'data:'));
+    }
+
+    function validMessageChange(isAdmin) {
+      let d = request.resource.data;
+      let content = changed().hasOnly(['text', 'editedAt', 'deleted', 'file', 'replyTo', 'reactions'])
+        && d.text is string && d.text.size() <= 4000;
+      let erased = d.get('deleted', false) == true && d.text == '' && !('file' in d);
+      return (changed().hasOnly(['reactions']) && onlyMyEntry('reactions')
+          && d.reactions.get(me(), '').size() <= 10)
+        || (resource.data.uid == me() && content
+          && (!('file' in d) || d.file == resource.data.get('file', null)))
+        || (isAdmin && content && erased);
+    }
+
+    // Opening a view-once message wipes its content.
+    function opensOnce() {
+      let d = request.resource.data;
+      return resource.data.get('viewOnce', false) == true && resource.data.uid != me()
+        && changed().hasOnly(['text', 'file', 'opened', 'replyTo'])
+        && d.opened == true && d.text == '' && !('file' in d);
+    }
+
+    match /messages/{messageId} {
+      allow read: if signedIn();
+      allow create: if signedIn() && validNewMessage();
+      allow update: if signedIn() && validMessageChange(me() in chat('main').admins);
+    }
+
+    // ---- Chats ----
+
+    match /chats/{chatId} {
+      function isMember() { return chatId == 'main' || me() in resource.data.members; }
+      function validInfo(d) {
+        return d.name is string && d.name.size() >= 1 && d.name.size() <= 60
+          && d.about is string && d.about.size() <= 300
+          && (d.photo == null || (d.photo is string && d.photo.size() <= 60000));
+      }
+      function validNewChat() {
+        let d = request.resource.data;
+        return d.createdBy == me()
+          && d.createdAt == request.time
+          && d.count == 0
+          && d.last == null
+          && d.blockedBy == []
+          && d.vanish == false
+          && ((chatId == 'main' && d.type == 'public' && d.admins == [me()] && validInfo(d))
+            || (chatId != 'main' && d.type == 'group' && d.admins == [me()]
+              && me() in d.members && d.members.size() <= 200 && validInfo(d))
+            || (d.type == 'direct' && d.admins == []
+              && d.members.size() == 2 && me() in d.members
+              && d.members[0] < d.members[1]
+              && chatId == d.members[0] + '_' + d.members[1]));
+      }
+
+      // Read markers, typing, and the "last message" summary.
+      function activity() {
+        let d = request.resource.data;
+        let old = resource.data;
+        let sameSummary = d.last == old.last && d.count == old.count && d.updatedAt == old.updatedAt;
+        let newMessage = d.count == old.count + 1 && d.last.uid == me()
+          && d.updatedAt == request.time && old.blockedBy.size() == 0;
+        let editedLast = d.count == old.count && d.updatedAt == old.updatedAt
+          && old.last != null && d.last.id == old.last.id && d.last.uid == old.last.uid
+          && (old.last.uid == me() || me() in old.admins);
+        return changed().hasOnly(['reads', 'typing', 'last', 'count', 'updatedAt'])
+          && onlyMyEntry('reads') && onlyMyEntry('typing')
+          && (sameSummary || newMessage || editedLast);
+      }
+      // Admins: name, photo, description, members and other admins.
+      function administration() {
+        let d = request.resource.data;
+        return resource.data.type != 'direct'
+          && me() in resource.data.admins
+          && changed().hasOnly(['name', 'about', 'photo', 'members', 'admins'])
+          && validInfo(d)
+          && d.admins.size() >= 1
+          && (chatId == 'main'
+            || (d.members.size() <= 200 && d.members.hasAll(d.admins)));
+      }
+      function leaving() {
+        let d = request.resource.data;
+        return resource.data.type == 'group'
+          && changed().hasOnly(['members', 'admins'])
+          && d.members == resource.data.members.removeAll([me()])
+          && d.admins == resource.data.admins.removeAll([me()])
+          && d.admins.size() >= 1;
+      }
+      function blocking() {
+        let d = request.resource.data;
+        return resource.data.type == 'direct'
+          && changed().hasOnly(['blockedBy'])
+          && d.blockedBy.size() <= 2
+          && d.blockedBy.removeAll([me()]) == resource.data.blockedBy.removeAll([me()]);
+      }
+
+      function vanishing() {
+        return request.resource.data.vanish is bool
+          && changed().hasOnly(['vanish'])
+          && (resource.data.type == 'direct'
+            || (resource.data.type == 'group' && me() in resource.data.admins));
+      }
+      // Either person can delete a direct chat, unless the other has blocked them
+      // (otherwise deleting would undo the block).
+      function canDelete(d) {
+        return (d.type == 'group' && me() in d.admins)
+          || (d.type == 'direct' && me() in d.members && d.blockedBy.removeAll([me()]).size() == 0);
+      }
+
+      allow read: if signedIn() && isMember();
+      allow create: if signedIn() && validNewChat();
+      allow update: if signedIn() && isMember()
+        && (activity() || administration() || leaving() || blocking() || vanishing());
+      allow delete: if signedIn() && canDelete(resource.data);
+
+      match /messages/{messageId} {
+        allow read: if signedIn() && me() in chat(chatId).members;
+        allow create: if signedIn() && me() in chat(chatId).members
+          && chat(chatId).blockedBy.size() == 0 && validNewMessage();
+        allow update: if signedIn() && me() in chat(chatId).members
+          && (validMessageChange(me() in chat(chatId).admins)
+            || (chat(chatId).type == 'direct' && opensOnce()));
+        allow delete: if signedIn() && me() in chat(chatId).members
+          && (canDelete(chat(chatId)) || resource.data.get('vanish', false) == true);
+      }
+
+      // Watch together: the video everyone in the chat is on, and where it is up to.
+      match /watch/now {
+        allow read, delete: if signedIn() && me() in chat(chatId).members;
+        allow create, update: if signedIn() && me() in chat(chatId).members
+          && chat(chatId).blockedBy.size() == 0
+          && request.resource.data.keys().hasOnly(['videoId', 'playing', 'position', 'at', 'by'])
+          && request.resource.data.videoId.matches('^[A-Za-z0-9_-]{11}$')
+          && request.resource.data.playing is bool
+          && request.resource.data.position is number
+          && request.resource.data.at == request.time
+          && request.resource.data.by == me();
+      }
+    }
+
+    // ---- People ----
+
+    match /users/{uid} {
+      allow read: if signedIn();
+      allow create, update: if signedIn() && uid == me()
+        && request.resource.data.keys().hasOnly(['name', 'photo', 'about'])
+        && request.resource.data.name is string
+        && request.resource.data.name.size() >= 1 && request.resource.data.name.size() <= 60
+        && request.resource.data.about is string && request.resource.data.about.size() <= 300;
+
+      match /private/{document} {
+        allow read, write: if signedIn() && uid == me();
+      }
+    }
+
+    match /presence/{uid} {
+      allow read: if signedIn();
+      allow create, update: if signedIn() && uid == me()
+        && request.resource.data.keys().hasOnly(['lastSeen'])
+        && request.resource.data.lastSeen == request.time;
+    }
+
+    // ---- One-to-one calls (connection setup only; audio and video go peer to peer) ----
+
+    match /calls/{callId} {
+      allow read: if signedIn() && (resource.data.from == me() || resource.data.to == me());
+      allow create: if signedIn()
+        && request.resource.data.from == me()
+        && request.resource.data.status == 'ringing'
+        && request.resource.data.createdAt == request.time
+        && chat(request.resource.data.chatId).type == 'direct'
+        && chat(request.resource.data.chatId).blockedBy.size() == 0
+        && request.resource.data.to != me()
+        && chat(request.resource.data.chatId).members.hasAll([me(), request.resource.data.to]);
+      allow update: if signedIn()
+        && (resource.data.from == me() || resource.data.to == me())
+        && changed().hasOnly(['status', 'answer']);
+      allow delete: if signedIn()
+        && (resource.data.from == me() || resource.data.to == me());
+    }
+  }
+}
